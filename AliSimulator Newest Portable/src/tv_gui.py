@@ -69,12 +69,14 @@ pressed on its aspect-ratio page: that screen keeps redrawing its progress
 for about an hour and ignores every key except EXIT (which takes a minute or
 two to act).
 """
+import io
 import os
 import queue
 import re
 import sys
 import threading
 import time
+import traceback
 import tkinter as tk
 from tkinter import filedialog, ttk
 
@@ -113,7 +115,7 @@ REMOTE = [
 ]
 COLOURS = [("RED", "#c0392b"), ("GREEN", "#27ae60"), ("YELLOW", "#d4ac0d"), ("BLUE", "#2471a3")]
 REFRESH_S = 1.5         # screen refresh interval while the GE keeps drawing
-CPU_OSD_REFRESH_S = 3.0 # fallback screen refresh interval for CPU-drawn OSDs (sim.ge_ops == 0)
+CPU_OSD_REFRESH_S = 0.5 # fallback screen refresh interval for CPU-drawn OSDs (sim.ge_ops == 0)
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _CTRL_TRANS = str.maketrans({i: "·" for i in range(32) if i not in (9, 10)})
 KEYMAP = {
@@ -293,11 +295,23 @@ class TvGui:
 
         root.bind("<Key>", self.on_key)
         root.protocol("WM_DELETE_WINDOW", self.close)
+        # Tk variables belong to the main thread. Publish plain values for the
+        # worker, including live IR selection, without calling Tcl from it.
+        self._options = {}
+        for name in ("family", "signal", "usb", "ir", "hw102_workaround"):
+            var = getattr(self, name + "_var")
+            var.trace_add("write", lambda *_args, n=name: self._publish_option(n))
+            self._publish_option(name)
+        self._display_error = ""
         self.thread = threading.Thread(target=self.emulate_loop, daemon=True)
         self.thread.start()
         root.after(200, self.refresh)
 
     # ---- Toolbar & configuration helpers ------------------------------------
+    def _publish_option(self, name):
+        # Copy-on-write keeps each worker read a consistent plain-Python snapshot.
+        self._options = {**self._options, name: getattr(self, name + "_var").get()}
+
     def _sync_dump_combo_display(self):
         self.dump_var.set(dump_catalog.catalog_label_for(self.dump, self._catalog))
 
@@ -419,11 +433,29 @@ class TvGui:
 
     def _show(self, data):
         ppm = data if isinstance(data, (bytes, bytearray)) else self._to_ppm(data)
-        img = tk.PhotoImage(data=ppm, format="PPM")
+        from PIL import Image, ImageTk
+        with Image.open(io.BytesIO(ppm)) as image:
+            img = ImageTk.PhotoImage(image, master=self.root)
         self.screen.configure(image=img, width=self._w, height=self._h)
         self.screen.image = img
 
     def refresh(self):
+        try:
+            self._refresh_once()
+            self._display_error = ""
+        except Exception as exc:
+            self._display_error = f"DISPLAY FAILED: {exc!r}"
+            self._shown_status = None
+            traceback.print_exc()
+            try:
+                self.status_var.set(self._display_error)
+            except Exception:
+                pass
+        finally:
+            if not self.stop:
+                self.root.after(100, self.refresh)
+
+    def _refresh_once(self):
         if self.frame is not None:
             self._show(self.frame)
             self.frame = None
@@ -448,8 +480,6 @@ class TvGui:
         if st != self._shown_status:
             self._shown_status = st
             self.status_var.set(st)
-        if not self.stop:
-            self.root.after(100, self.refresh)
 
     def on_key(self, event):
         if event.keysym == "F5":
@@ -506,7 +536,11 @@ class TvGui:
     def emulate_loop(self):
         while not self.stop:
             self._reload_requested = False
-            self.emulate_one()
+            try:
+                self.emulate_one()
+            except Exception as exc:
+                self.status = f"EMULATION FAILED: {exc!r}"
+                traceback.print_exc()
             sim = self._current_sim
             self._current_sim = None
             if sim is not None and getattr(sim, "_stopper", None) is not None:
@@ -519,7 +553,7 @@ class TvGui:
 
     def emulate_one(self):
         dump = self.dump
-        fam_sel = self.family_var.get()
+        fam_sel = self._options["family"]
         chip_arg = None if fam_sel == "Auto" else fam_sel
         hw102_profile_active = False
         try:
@@ -534,12 +568,12 @@ class TvGui:
             sim.setGpioHandler(panel.on_gpio_write)
             sim.loadFile(dump, chip=chip_arg)
             hw102_profile_active = hw102_workaround.install_hw102_ir_profile(sim)
-            if self.signal_var.get():
+            if self._options["signal"]:
                 sim.set_signal(True)
                 sim.attach_mux()
             else:
                 sim.attach_tuner()
-            usb_stick_ui.attach(sim, self.usb_var.get())
+            usb_stick_ui.attach(sim, self._options["usb"])
         except Exception as e:
             self.status = f"LOAD FAILED ({os.path.basename(dump)}): {e!r}"
             return
@@ -588,7 +622,7 @@ class TvGui:
                             note = "signal OFF"
                     else:
                         gate_fallback_active = (self._hw102_applicable and
-                                                self.hw102_workaround_var.get())
+                                                self._options["hw102_workaround"])
                         gate_info = (hw102_workaround.apply_input_workaround(sim)
                                      if gate_fallback_active else None)
                         if gate_fallback_active and (not gate_info or not gate_info.get("ok")):
@@ -596,7 +630,7 @@ class TvGui:
                                       if gate_info else "HW102 maincode fingerprint check failed")
                             note = f"HW102 gate fallback: {reason}; key {key} not sent"
                         else:
-                            ir_sel = self.ir_var.get()
+                            ir_sel = self._options["ir"]
                             coding = None if ir_sel == "Auto" else ir_sel
                             if hw102_profile_active and coding is None:
                                 coding = hw102_workaround.HW102_IR_CODING
@@ -610,11 +644,11 @@ class TvGui:
             # Redraw once the GE has finished drawing (no new commands this
             # slice), and while it keeps drawing at least every REFRESH_S; for
             # CPU-drawn OSDs where sim.ge_ops stays 0 (e.g. M3329), also
-            # refresh periodically every CPU_OSD_REFRESH_S once booted.
+            # refresh periodically regardless of estimated instruction count.
             now = time.time()
             drawing = sim.ge_ops != last_ops
             ge_ready = sim.ge_ops != shown_ops and (not drawing or now - shown_at >= REFRESH_S)
-            cpu_osd_ready = sim.ge_ops == 0 and sim.instruction_count >= 2_000_000 and now - shown_at >= CPU_OSD_REFRESH_S
+            cpu_osd_ready = sim.ge_ops == 0 and now - shown_at >= CPU_OSD_REFRESH_S
             if ge_ready or cpu_osd_ready:
                 shown_ops, shown_at = sim.ge_ops, now
                 try:
@@ -623,10 +657,11 @@ class TvGui:
                 except Exception as e:
                     note = f"capture: {e}"
             last_ops = sim.ge_ops
-            app = app or "Application version" in "".join(uart[-400:]) or sim.ge_ops > 0
+            app = app or any(marker in "".join(uart[-400:]) for marker in
+                             ("Application version", "[boot] init complete")) or sim.ge_ops > 0
             phase = "application running" if app else "booting"
             queued = len(sim._irc_frames)
-            ir_sel = self.ir_var.get()
+            ir_sel = self._options["ir"]
             ir_used = sim.ir_coding if ir_sel == "Auto" else ir_sel
             tinfo = sim.tuner_info()
             tuner_str = f"  [{tinfo}]" if tinfo and not tinfo.endswith(": not tuned") else ""
@@ -640,7 +675,7 @@ class TvGui:
                 modes.append("non-HW102 C3503 gate/profile unverified")
             if self._hw102_bundled_sidecar:
                 modes.append("bundled emulator-only OTP sidecar")
-            if self._hw102_applicable and self.hw102_workaround_var.get():
+            if self._hw102_applicable and self._options["hw102_workaround"]:
                 modes.append("HW102 gate fallback ON")
             if getattr(sim.chip, "chip_id", None) == 0x3503:
                 modes.append("C3503 GMA keep-alive policy")

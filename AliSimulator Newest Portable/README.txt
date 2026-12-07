@@ -46,3 +46,16 @@ dumps\         Default firmware and its remote profile, plus original dumps
 sidecars\      Original optional sidecar profiles
 requirements.txt
 Start Simulator.bat
+
+
+TV GUI boot/display fixes
+------------------------
+CPU-drawn screens (including newest.abs) are polled every 0.5 seconds,
+independent of the estimated instruction count. The newest firmware boot
+completion message now changes the status to application running.
+Tk settings are copied on the UI thread; emulation never reads Tk variables.
+Frames use Pillow ImageTk, and display/worker errors are reported instead of
+silently leaving the initial booting screen. Check the terminal for tracebacks.
+Use Family: Auto (or C3503) with newest.abs. Initial firmware delays still
+apply; a No Signal screen is expected until channels have been scanned.
+Windows native timing and the live Windows Tk GUI still require local testing.
